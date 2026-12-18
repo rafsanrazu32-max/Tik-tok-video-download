@@ -1,6 +1,7 @@
 import os
 import re
 import uuid
+import time
 import asyncio
 import hashlib
 from collections import defaultdict
@@ -8,6 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from http import HTTPStatus
 
+import httpx
 import yt_dlp
 from fastapi import FastAPI, Request, Response, Header
 from telegram import (
@@ -15,6 +17,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     InputMediaVideo,
+    InputMediaPhoto,
 )
 from telegram.ext import (
     Application,
@@ -29,37 +32,36 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable সেট করা হয়নি!")
 
-# Render নিজে থেকেই RENDER_EXTERNAL_URL সেট করে দেয়
 WEBHOOK_BASE_URL = (
     os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
 ).strip()
 
-# Webhook সিকিউরিটি টোকেন (BOT_TOKEN থেকে অটো তৈরি হবে)
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# বাংলাদেশ সময় (UTC+6)
+MAX_FILE_BYTES = int(49.5 * 1024 * 1024)
 BD_TZ = timezone(timedelta(hours=6))
 
-# TikTok লিংক চেনার Regex
 TIKTOK_REGEX = re.compile(r"https?://(?:www\.|vm\.|vt\.|m\.)?tiktok\.com/[^\s]+")
+SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
-# ================= বাটন ও কিবোর্ড =================
-BTN_BATCH_ON = "📥 একসাথে লিংক দিন"
-BTN_BATCH_OFF = "❌ ব্যাচ মোড বন্ধ"
-BTN_SEND_ALL = "🚀 সব ভিডিও পাঠাও"
-BTN_CLEAR_QUEUE = "🗑️ লিস্ট ক্লিয়ার"
-BTN_TODAY = "📅 আজকের সব ভিডিও"
-BTN_HELP = "ℹ️ সাহায্য"
+# ================= কালারফুল ইংরেজি বাটন =================
+BTN_BATCH_ON = "📥 Batch Mode"
+BTN_BATCH_OFF = "❌ Exit Batch"
+BTN_SEND_ALL = "🚀 Download All"
+BTN_CLEAR_QUEUE = "🗑️ Clear Queue"
+BTN_TODAY = "📅 Today's Videos"
 
 
 def get_normal_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton(BTN_BATCH_ON), KeyboardButton(BTN_TODAY)],
-            [KeyboardButton(BTN_HELP)],
+            [
+                KeyboardButton(BTN_BATCH_ON, style="primary"),
+                KeyboardButton(BTN_TODAY, style="success"),
+            ],
         ],
         resize_keyboard=True,
     )
@@ -68,56 +70,302 @@ def get_normal_keyboard() -> ReplyKeyboardMarkup:
 def get_batch_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton(BTN_SEND_ALL), KeyboardButton(BTN_CLEAR_QUEUE)],
-            [KeyboardButton(BTN_BATCH_OFF), KeyboardButton(BTN_TODAY)],
+            [
+                KeyboardButton(BTN_SEND_ALL, style="success"),
+                KeyboardButton(BTN_CLEAR_QUEUE, style="danger"),
+            ],
+            [
+                KeyboardButton(BTN_BATCH_OFF, style="danger"),
+                KeyboardButton(BTN_TODAY, style="primary"),
+            ],
         ],
         resize_keyboard=True,
     )
 
 
-# ================= ইন-মেমোরি স্টোরেজ =================
-# ইউজার ব্যাচ মোডে আছে কি না
+# ================= ইন-মেমোরি স্টোরেজ ও লক =================
 batch_mode_users: dict[int, bool] = defaultdict(bool)
-# ব্যাচ মোডে জমা রাখা লিংকের লিস্ট
 user_queues: dict[int, list[str]] = defaultdict(list)
-# আজকের ডাউনলোড করা ভিডিওর file_id: {user_id: {"date": "YYYY-MM-DD", "files": [file_id, ...]}}
+# {user_id: {"date": "YYYY-MM-DD", "items": [{"type": "video"|"photo", "file_id": "..."}]}}
 today_downloads: dict[int, dict] = {}
-# একই ইউজার যেন একসাথে ডাবল প্রসেস শুরু না করে সেজন্য লক
 user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-# ব্যাকগ্রাউন্ড টাস্ক ট্র্যাকিং
 background_tasks: set[asyncio.Task] = set()
+
+# TikWM ফ্রি API-এর 1 req/sec লিমিট সামলানোর জন্য লক
+tikwm_rate_lock = asyncio.Lock()
+last_tikwm_call = 0.0
 
 
 def get_today_str() -> str:
     return datetime.now(BD_TZ).strftime("%Y-%m-%d")
 
 
-def save_today_file_id(user_id: int, file_id: str) -> None:
+def normalize_tiktok_url(url: str) -> str:
+    """ডুপ্লিকেট চেক করার জন্য ট্র্যাকিং প্যারামিটার বাদ দিয়ে ক্লিন লিংক তৈরি করে।"""
+    return url.split("?")[0].rstrip("/")
+
+
+def save_today_item(user_id: int, item_type: str, file_id: str) -> None:
     today = get_today_str()
     record = today_downloads.get(user_id)
+    entry = {"type": item_type, "file_id": file_id}
     if not record or record.get("date") != today:
-        today_downloads[user_id] = {"date": today, "files": [file_id]}
+        today_downloads[user_id] = {"date": today, "items": [entry]}
     else:
-        record["files"].append(file_id)
+        record["items"].append(entry)
 
 
-def get_today_file_ids(user_id: int) -> list[str]:
+def get_today_items(user_id: int) -> list[dict]:
     today = get_today_str()
     record = today_downloads.get(user_id)
     if not record or record.get("date") != today:
         return []
-    return record.get("files", [])
+    return record.get("items", [])
 
 
-# ================= ভিডিও ডাউনলোড ফাংশন =================
-def download_tiktok_sync(url: str, output_template: str) -> str:
+def format_progress_text(
+    prefix: str,
+    downloaded: int,
+    total: int,
+    speed_bps: float,
+    frame_idx: int,
+    custom_pct: float | None = None,
+) -> str:
+    spinner = SPINNER_FRAMES[frame_idx % len(SPINNER_FRAMES)]
+    if custom_pct is not None:
+        pct = max(0, min(100, int(custom_pct)))
+        filled = pct // 10
+        bar = "█" * filled + "░" * (10 - filled)
+        return f"{prefix}\n{spinner} [{bar}] {pct}%"
+
+    if total > 0:
+        pct = max(0, min(100, int((downloaded / total) * 100)))
+        filled = pct // 10
+        bar = "█" * filled + "░" * (10 - filled)
+        speed_mb = speed_bps / (1024 * 1024)
+        speed_str = f" • {speed_mb:.1f} MB/s" if speed_mb > 0.05 else ""
+        return f"{prefix}\n{spinner} [{bar}] {pct}%{speed_str}"
+
+    mb_done = downloaded / (1024 * 1024)
+    return f"{prefix}\n{spinner} Downloading... {mb_done:.1f} MB"
+
+
+class ProgressUpdater:
+    """টেলিগ্রাম ফ্লাড লিমিট এড়িয়ে প্রতি ১.৫ সেকেন্ডে প্রোগ্রেস এডিট করে।"""
+
+    def __init__(self, status_msg, prefix: str):
+        self.status_msg = status_msg
+        self.prefix = prefix
+        self.last_edit = 0.0
+        self.frame_idx = 0
+        self.last_text = ""
+
+    async def update(
+        self,
+        downloaded: int = 0,
+        total: int = 0,
+        speed_bps: float = 0.0,
+        custom_pct: float | None = None,
+        force: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        if not force and (now - self.last_edit < 1.5):
+            return
+
+        self.frame_idx += 1
+        text = format_progress_text(
+            self.prefix, downloaded, total, speed_bps, self.frame_idx, custom_pct
+        )
+        if text == self.last_text:
+            return
+
+        self.last_edit = now
+        self.last_text = text
+        try:
+            await self.status_msg.edit_text(text)
+        except Exception:
+            pass
+
+
+# ================= ডাউনলোড ইঞ্জিন (TikWM HD + yt-dlp Fallback) =================
+async def fetch_tikwm_metadata(url: str) -> dict | None:
+    global last_tikwm_call
+
+    for attempt in range(2):
+        async with tikwm_rate_lock:
+            elapsed = time.monotonic() - last_tikwm_call
+            if elapsed < 1.25:
+                await asyncio.sleep(1.25 - elapsed)
+
+            try:
+                async with httpx.AsyncClient(
+                    timeout=20.0, follow_redirects=True
+                ) as client:
+                    resp = await client.post(
+                        "https://www.tikwm.com/api/",
+                        data={"url": url, "hd": 1},
+                    )
+                    last_tikwm_call = time.monotonic()
+                    resp.raise_for_status()
+                    payload = resp.json()
+            except Exception:
+                last_tikwm_call = time.monotonic()
+                payload = None
+
+        if payload and payload.get("code") == 0 and payload.get("data"):
+            return payload["data"]
+
+        # রেট লিমিট হলে একবার ছোট বিরতি দিয়ে রিট্রাই
+        msg = (payload or {}).get("msg", "").lower()
+        if attempt == 0 and "limit" in msg:
+            await asyncio.sleep(1.5)
+            continue
+        break
+
+    return None
+
+
+async def download_via_tikwm(
+    url: str, progress: ProgressUpdater
+) -> tuple[str, list[str], str | None]:
+    """
+    রিটার্ন করে: (media_kind, file_paths, error_message)
+    media_kind: "video" | "photos" | "error"
+    """
+    data = await fetch_tikwm_metadata(url)
+    if not data:
+        return "error", [], "TikWM could not fetch post info."
+
+    # ১. ফটো পোস্ট চেক (স্লাইডশো হলে শুধু ছবি ডাউনলোড হবে, ভিডিও নয়)
+    images = data.get("images")
+    if isinstance(images, list) and len(images) > 0:
+        downloaded_photos: list[str] = []
+        total_imgs = len(images)
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, follow_redirects=True
+            ) as client:
+                for idx, img_url in enumerate(images, start=1):
+                    if img_url.startswith("/"):
+                        img_url = f"https://www.tikwm.com{img_url}"
+
+                    out_img = os.path.join(
+                        DOWNLOAD_DIR, f"{uuid.uuid4()}_{idx}.jpg"
+                    )
+                    async with client.stream("GET", img_url) as r:
+                        r.raise_for_status()
+                        with open(out_img, "wb") as f:
+                            async for chunk in r.aiter_bytes(65536):
+                                f.write(chunk)
+
+                    if os.path.exists(out_img) and os.path.getsize(out_img) > 500:
+                        downloaded_photos.append(out_img)
+
+                    pct = (idx / total_imgs) * 100
+                    await progress.update(
+                        custom_pct=pct, force=(idx == total_imgs)
+                    )
+
+            if downloaded_photos:
+                return "photos", downloaded_photos, None
+            return "error", [], "Failed to download photos."
+        except Exception as e:
+            for p in downloaded_photos:
+                if os.path.exists(p):
+                    os.remove(p)
+            return "error", [], f"Photo download error: {e}"
+
+    # ২. এইচডি ভিডিও ডাউনলোড (hdplay প্রাধান্য পাবে, ৫০ এমবির বড় হলে play ট্রাই করবে)
+    candidates: list[str] = []
+    for key in ("hdplay", "play"):
+        candidate = data.get(key)
+        if not candidate:
+            continue
+        if candidate.startswith("/"):
+            candidate = f"https://www.tikwm.com{candidate}"
+        lower_c = candidate.lower()
+        if ".mp3" in lower_c or "/music/" in lower_c:
+            continue
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    if not candidates:
+        return "error", [], "No downloadable HD video stream found."
+
+    saw_oversize = False
+    last_err = "Video download failed."
+
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        for media_url in candidates:
+            out_mp4 = os.path.join(DOWNLOAD_DIR, f"{uuid.uuid4()}.mp4")
+            try:
+                async with client.stream("GET", media_url) as r:
+                    r.raise_for_status()
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if "audio/" in ctype:
+                        continue
+
+                    total_bytes = int(r.headers.get("content-length") or 0)
+                    if total_bytes > MAX_FILE_BYTES:
+                        saw_oversize = True
+                        continue
+
+                    downloaded = 0
+                    start_t = time.monotonic()
+                    oversize_during_stream = False
+
+                    with open(out_mp4, "wb") as f:
+                        async for chunk in r.aiter_bytes(chunk_size=65536):
+                            downloaded += len(chunk)
+                            if downloaded > MAX_FILE_BYTES:
+                                oversize_during_stream = True
+                                saw_oversize = True
+                                break
+                            f.write(chunk)
+
+                            elapsed = max(0.01, time.monotonic() - start_t)
+                            speed = downloaded / elapsed
+                            await progress.update(downloaded, total_bytes, speed)
+
+                    if oversize_during_stream:
+                        if os.path.exists(out_mp4):
+                            os.remove(out_mp4)
+                        continue
+
+                if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 2048:
+                    await progress.update(custom_pct=100, force=True)
+                    return "video", [out_mp4], None
+                else:
+                    if os.path.exists(out_mp4):
+                        os.remove(out_mp4)
+            except Exception as e:
+                last_err = str(e)
+                if os.path.exists(out_mp4):
+                    os.remove(out_mp4)
+
+    if saw_oversize:
+        return "error", [], "Video size is larger than 50 MB."
+    return "error", [], last_err
+
+
+def _ytdlp_sync(url: str, output_template: str, state: dict) -> str:
+    def hook(d):
+        if d.get("status") == "downloading":
+            state["downloaded"] = d.get("downloaded_bytes") or 0
+            state["total"] = (
+                d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            )
+            state["speed"] = d.get("speed") or 0.0
+
     ydl_opts = {
-        # Render-এ ffmpeg ছাড়াই সরাসরি MP4 নামানোর জন্য
         "format": "best[ext=mp4]/best",
         "outtmpl": output_template,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "retries": 3,
+        "progress_hooks": [hook],
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -127,34 +375,66 @@ def download_tiktok_sync(url: str, output_template: str) -> str:
         return ydl.prepare_filename(info)
 
 
-async def safe_download_video(url: str) -> tuple[str | None, str | None]:
-    """ভিডিও ডাউনলোড করে (file_path, error_message) রিটার্ন করে।"""
+async def download_via_ytdlp(
+    url: str, progress: ProgressUpdater
+) -> tuple[str, list[str], str | None]:
     unique_name = f"{uuid.uuid4()}.%(ext)s"
     output_template = os.path.join(DOWNLOAD_DIR, unique_name)
+    state = {"downloaded": 0, "total": 0, "speed": 0.0}
+    stop_event = asyncio.Event()
+
+    async def poll_progress():
+        while not stop_event.is_set():
+            await progress.update(
+                state["downloaded"], state["total"], state["speed"]
+            )
+            await asyncio.sleep(1.5)
+
+    poller = asyncio.create_task(poll_progress())
     file_path = None
     try:
         file_path = await asyncio.to_thread(
-            download_tiktok_sync, url, output_template
+            _ytdlp_sync, url, output_template, state
         )
-        if not os.path.exists(file_path):
-            return None, "ফাইল পাওয়া যায়নি।"
+        stop_event.set()
+        await poller
 
-        size_mb = os.path.getsize(file_path) / (1024 * 1024)
-        if size_mb > 49.5:
+        if not file_path or not os.path.exists(file_path):
+            return "error", [], "Downloaded file not found."
+
+        if os.path.getsize(file_path) > MAX_FILE_BYTES:
             os.remove(file_path)
-            return None, "ভিডিওটির সাইজ ৫০ এমবির বেশি।"
+            return "error", [], "Video size is larger than 50 MB."
 
-        return file_path, None
+        await progress.update(custom_pct=100, force=True)
+        return "video", [file_path], None
     except Exception as e:
+        stop_event.set()
+        if not poller.done():
+            poller.cancel()
         if file_path and os.path.exists(file_path):
             os.remove(file_path)
-        return None, str(e)
+        return "error", [], str(e)
 
 
-async def send_local_videos_group(
-    message, user_id: int, file_paths: list[str]
-) -> None:
-    """লোকাল ফাইলগুলোকে অ্যালবাম (Media Group) আকারে পাঠিয়ে ফাইল ডিলিট করে।"""
+async def smart_download_tiktok(
+    url: str, progress: ProgressUpdater
+) -> tuple[str, list[str], str | None]:
+    """প্রথমে TikWM (HD + Photo Post) চেষ্টা করে, ফেইল করলে yt-dlp ব্যাকআপ নেয়।"""
+    kind, paths, err = await download_via_tikwm(url, progress)
+    if kind in ("video", "photos"):
+        return kind, paths, None
+
+    # আসল ৫০ এমবি লিমিট বা ফটো পোস্ট হলে yt-dlp দিয়ে অযথা চেষ্টা করার দরকার নেই
+    if err == "Video size is larger than 50 MB." or "/photo/" in url:
+        return "error", [], err
+
+    # ব্যাকআপ হিসেবে yt-dlp
+    return await download_via_ytdlp(url, progress)
+
+
+# ================= মিডিয়া পাঠানোর হেল্পার =================
+async def send_videos_album(message, user_id: int, file_paths: list[str]) -> None:
     if not file_paths:
         return
 
@@ -166,7 +446,7 @@ async def send_local_videos_group(
                     video=f, supports_streaming=True
                 )
                 if sent.video:
-                    save_today_file_id(user_id, sent.video.file_id)
+                    save_today_item(user_id, "video", sent.video.file_id)
         else:
             media = []
             for path in file_paths:
@@ -177,9 +457,8 @@ async def send_local_videos_group(
             sent_messages = await message.reply_media_group(media=media)
             for msg in sent_messages:
                 if msg.video:
-                    save_today_file_id(user_id, msg.video.file_id)
+                    save_today_item(user_id, "video", msg.video.file_id)
     except Exception:
-        # কোনো কারণে মিডিয়া গ্রুপ ফেল করলে আলাদাভাবে পাঠানোর চেষ্টা
         for h in handles:
             h.close()
         handles.clear()
@@ -192,7 +471,7 @@ async def send_local_videos_group(
                             video=f, supports_streaming=True
                         )
                         if sent.video:
-                            save_today_file_id(user_id, sent.video.file_id)
+                            save_today_item(user_id, "video", sent.video.file_id)
                 except Exception:
                     pass
     finally:
@@ -209,60 +488,99 @@ async def send_local_videos_group(
                     pass
 
 
+async def send_photos_album(message, user_id: int, photo_paths: list[str]) -> None:
+    if not photo_paths:
+        return
+
+    try:
+        for i in range(0, len(photo_paths), 10):
+            chunk = photo_paths[i : i + 10]
+            if len(chunk) == 1:
+                with open(chunk[0], "rb") as f:
+                    sent = await message.reply_photo(photo=f)
+                    if sent.photo:
+                        save_today_item(user_id, "photo", sent.photo[-1].file_id)
+            else:
+                handles = []
+                try:
+                    media = []
+                    for path in chunk:
+                        f = open(path, "rb")
+                        handles.append(f)
+                        media.append(InputMediaPhoto(media=f))
+                    sent_messages = await message.reply_media_group(media=media)
+                    for msg in sent_messages:
+                        if msg.photo:
+                            save_today_item(
+                                user_id, "photo", msg.photo[-1].file_id
+                            )
+                finally:
+                    for h in handles:
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+            await asyncio.sleep(0.3)
+    finally:
+        for path in photo_paths:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
 # ================= বট হ্যান্ডলারসমূহ =================
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     batch_mode_users[user_id] = False
     await update.message.reply_text(
-        "👋 স্বাগতম! আমি আপনার TikTok ভিডিও ডাউনলোডার বট।\n\n"
-        "• সরাসরি কোনো TikTok লিংক দিলে সাথে সাথে ডাউনলোড করে দেব।\n"
-        "• অনেকগুলো ভিডিও একসাথে নিতে চাইলে নিচের **'📥 একসাথে লিংক দিন'** বাটনে চাপ দিন।\n"
-        "• আজকে ডাউনলোড করা সব ভিডিও একসাথে পেতে **'📅 আজকের সব ভিডিও'** বাটনে চাপ দিন।",
+        "👋 Welcome! Send me any public TikTok link to download in HD quality (videos or photo posts).\n\n"
+        "• Use **📥 Batch Mode** to queue multiple links and download them together.\n"
+        "• Use **📅 Today's Videos** to get all items you downloaded today.",
         reply_markup=get_normal_keyboard(),
-        parse_mode="Markdown",
-    )
-
-
-async def handle_help(update: Update) -> None:
-    await update.message.reply_text(
-        "📌 **ব্যবহারের নিয়ম:**\n\n"
-        "১. **একটা ভিডিও:** যেকোনো পাবলিক TikTok লিংক পাঠান, সাথে সাথে ভিডিও পাবেন।\n"
-        "২. **অনেকগুলো ভিডিও একসাথে (Batch Mode):**\n"
-        "   - '📥 একসাথে লিংক দিন' বাটনে চাপ দিন।\n"
-        "   - এরপর একটার পর একটা লিংক পাঠাতে থাকুন (বট তখন ডাউনলোড না করে জমা রাখবে)।\n"
-        "   - সব লিংক দেওয়া শেষ হলে '🚀 সব ভিডিও পাঠাও' বাটনে ক্লিক করুন।\n"
-        "৩. **আজকের ভিডিও:** '📅 আজকের সব ভিডিও' বাটনে চাপ দিলে আজকে যত ভিডিও ডাউনলোড করেছেন সব একসাথে চলে আসবে।",
         parse_mode="Markdown",
     )
 
 
 async def handle_today_videos(update: Update) -> None:
     user_id = update.effective_user.id
-    file_ids = get_today_file_ids(user_id)
+    items = get_today_items(user_id)
 
-    if not file_ids:
-        await update.message.reply_text("আজকে এখনো কোনো ভিডিও ডাউনলোড করা হয়নি।")
+    if not items:
+        await update.message.reply_text("No downloads found for today yet.")
         return
 
     await update.message.reply_text(
-        f"📅 আজকে ডাউনলোড করা মোট **{len(file_ids)}টি** ভিডিও পাঠানো হচ্ছে...",
+        f"📅 Sending **{len(items)}** items from today...",
         parse_mode="Markdown",
     )
 
-    # টেলিগ্রাম অ্যালবামে একবারে সর্বোচ্চ ১০টি পাঠানো যায়
-    for i in range(0, len(file_ids), 10):
-        chunk = file_ids[i : i + 10]
+    for i in range(0, len(items), 10):
+        chunk = items[i : i + 10]
         if len(chunk) == 1:
-            await update.message.reply_video(
-                video=chunk[0], supports_streaming=True
-            )
+            item = chunk[0]
+            if item["type"] == "photo":
+                await update.message.reply_photo(photo=item["file_id"])
+            else:
+                await update.message.reply_video(
+                    video=item["file_id"], supports_streaming=True
+                )
         else:
-            media = [
-                InputMediaVideo(media=fid, supports_streaming=True)
-                for fid in chunk
-            ]
+            media = []
+            for item in chunk:
+                if item["type"] == "photo":
+                    media.append(InputMediaPhoto(media=item["file_id"]))
+                else:
+                    media.append(
+                        InputMediaVideo(
+                            media=item["file_id"], supports_streaming=True
+                        )
+                    )
             await update.message.reply_media_group(media=media)
         await asyncio.sleep(0.5)
+
+    await update.message.reply_text("Download Complete ✅")
 
 
 async def handle_batch_process(update: Update) -> None:
@@ -271,14 +589,14 @@ async def handle_batch_process(update: Update) -> None:
 
     if lock.locked():
         await update.message.reply_text(
-            "⏳ আপনার আগের ব্যাচ প্রসেস হচ্ছে, দয়া করে একটু অপেক্ষা করুন।"
+            "⏳ Your previous download is still processing. Please wait."
         )
         return
 
     urls = user_queues.get(user_id, []).copy()
     if not urls:
         await update.message.reply_text(
-            "আপনার লিস্টে কোনো লিংক জমা নেই! আগে একটার পর একটা TikTok লিংক পাঠান।"
+            "Your queue is empty! Send some TikTok links first."
         )
         return
 
@@ -288,60 +606,74 @@ async def handle_batch_process(update: Update) -> None:
 
         total = len(urls)
         status_msg = await update.message.reply_text(
-            f"⏳ মোট {total}টি ভিডিও ডাউনলোড শুরু হচ্ছে...",
+            f"⏳ Starting batch download ({total} items)...",
             reply_markup=get_normal_keyboard(),
         )
 
-        downloaded_batch: list[str] = []
-        failed_count = 0
+        video_batch: list[str] = []
+        failed_errors: list[str] = []
+        success_count = 0
 
         for idx, url in enumerate(urls, start=1):
-            try:
-                await status_msg.edit_text(
-                    f"⏳ ভিডিও ডাউনলোড হচ্ছে: {idx}/{total}..."
-                )
-            except Exception:
-                pass
+            progress = ProgressUpdater(
+                status_msg, f"⏳ Downloading ({idx}/{total})..."
+            )
+            await progress.update(custom_pct=0, force=True)
 
-            file_path, err = await safe_download_video(url)
-            if file_path:
-                downloaded_batch.append(file_path)
-            else:
-                failed_count += 1
+            kind, paths, err = await smart_download_tiktok(url, progress)
 
-            # ১০টি জমা হলেই সাথে সাথে অ্যালবাম আকারে পাঠিয়ে ডিস্ক খালি করা (Render 512MB RAM সেফ রাখার জন্য)
-            if len(downloaded_batch) == 10:
+            if kind == "video" and paths:
+                video_batch.extend(paths)
+                success_count += 1
+                if len(video_batch) == 10:
+                    try:
+                        await status_msg.edit_text(
+                            f"📤 Sending batch ({idx}/{total})..."
+                        )
+                    except Exception:
+                        pass
+                    await send_videos_album(update.message, user_id, video_batch)
+                    video_batch.clear()
+
+            elif kind == "photos" and paths:
+                # ফটো পোস্টের আগে জমে থাকা ভিডিও থাকলে পাঠিয়ে নেওয়া
+                if video_batch:
+                    await send_videos_album(update.message, user_id, video_batch)
+                    video_batch.clear()
                 try:
                     await status_msg.edit_text(
-                        f"📤 {idx}/{total} পর্যন্ত ভিডিও পাঠানো হচ্ছে..."
+                        f"📤 Sending photos ({idx}/{total})..."
                     )
                 except Exception:
                     pass
-                await send_local_videos_group(
-                    update.message, user_id, downloaded_batch
-                )
-                downloaded_batch.clear()
+                await send_photos_album(update.message, user_id, paths)
+                success_count += 1
 
-        # বাকি থাকা ১০টির কম ভিডিওগুলো পাঠানো
-        if downloaded_batch:
+            else:
+                failed_errors.append(f"Link {idx}: {err or 'Download failed'}")
+
+        if video_batch:
             try:
-                await status_msg.edit_text("📤 শেষের ভিডিওগুলো পাঠানো হচ্ছে...")
+                await status_msg.edit_text("📤 Sending final videos...")
             except Exception:
                 pass
-            await send_local_videos_group(
-                update.message, user_id, downloaded_batch
-            )
-            downloaded_batch.clear()
-
-        success_count = total - failed_count
-        summary = f"✅ কাজ সম্পন্ন! মোট {success_count}টি ভিডিও পাঠানো হয়েছে।"
-        if failed_count > 0:
-            summary += f"\n⚠️ {failed_count}টি ভিডিও ডাউনলোড করা যায়নি (প্রাইভেট বা ৫০ এমবির বড় হতে পারে)।"
+            await send_videos_album(update.message, user_id, video_batch)
+            video_batch.clear()
 
         try:
-            await status_msg.edit_text(summary)
+            await status_msg.delete()
         except Exception:
-            await update.message.reply_text(summary)
+            pass
+
+        if success_count > 0:
+            done_text = "Download Complete ✅"
+            if failed_errors:
+                done_text += "\n\n⚠️ Failed:\n" + "\n".join(failed_errors[:5])
+            await update.message.reply_text(done_text)
+        else:
+            await update.message.reply_text(
+                "❌ Could not download any links:\n" + "\n".join(failed_errors[:5])
+            )
 
 
 async def handle_text_message(
@@ -353,14 +685,14 @@ async def handle_text_message(
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
-    # ১. বাটন চেক
+    # ১. বাটন হ্যান্ডলিং
     if text == BTN_BATCH_ON:
         batch_mode_users[user_id] = True
         count = len(user_queues[user_id])
         await update.message.reply_text(
-            f"📥 **ব্যাচ মোড চালু হয়েছে!** (বর্তমান লিস্টে লিংক: {count}টি)\n\n"
-            "এখন একটার পর একটা TikTok লিংক পাঠাতে থাকুন। আমি সব জমা রাখব।\n"
-            "সব দেওয়া শেষ হলে **'🚀 সব ভিডিও পাঠাও'** বাটনে চাপ দেবেন।",
+            f"📥 **Batch Mode ON** (Queued: {count})\n\n"
+            "Send TikTok links one by one (duplicates will be skipped).\n"
+            "When finished, tap **🚀 Download All**.",
             reply_markup=get_batch_keyboard(),
             parse_mode="Markdown",
         )
@@ -369,14 +701,14 @@ async def handle_text_message(
     if text == BTN_BATCH_OFF:
         batch_mode_users[user_id] = False
         await update.message.reply_text(
-            "❌ ব্যাচ মোড বন্ধ করা হয়েছে। এখন লিংক দিলে সাথে সাথে ডাউনলোড হবে।",
+            "❌ Batch Mode OFF. Links will now download immediately.",
             reply_markup=get_normal_keyboard(),
         )
         return
 
     if text == BTN_CLEAR_QUEUE:
         user_queues[user_id].clear()
-        await update.message.reply_text("🗑️ জমা করা সব লিংক মুছে ফেলা হয়েছে।")
+        await update.message.reply_text("🗑️ Queue cleared.")
         return
 
     if text == BTN_SEND_ALL:
@@ -387,45 +719,110 @@ async def handle_text_message(
         await handle_today_videos(update)
         return
 
-    if text == BTN_HELP:
-        await handle_help(update)
-        return
-
-    # ২. TikTok লিংক চেক
+    # ২. TikTok লিংক খোঁজা
     urls = TIKTOK_REGEX.findall(text)
     if not urls:
         await update.message.reply_text(
-            "দয়া করে একটি সঠিক TikTok ভিডিওর লিংক দিন অথবা নিচের বাটন ব্যবহার করুন।"
+            "Please send a valid TikTok link or use the buttons below."
         )
         return
 
-    # ৩. ব্যাচ মোড চালু থাকলে শুধু লিস্টে জমা রাখা
+    # ৩. ব্যাচ মোড + ডুপ্লিকেট প্রোটেকশন (#4)
     if batch_mode_users[user_id]:
-        user_queues[user_id].extend(urls)
+        existing_keys = {
+            normalize_tiktok_url(u) for u in user_queues[user_id]
+        }
+        added_count = 0
+        duplicate_count = 0
+
+        for u in urls:
+            key = normalize_tiktok_url(u)
+            if key in existing_keys:
+                duplicate_count += 1
+            else:
+                existing_keys.add(key)
+                user_queues[user_id].append(u)
+                added_count += 1
+
         total_queued = len(user_queues[user_id])
+        if added_count > 0 and duplicate_count == 0:
+            await update.message.reply_text(
+                f"✅ Added {added_count} link(s)! (Total queued: **{total_queued}**)",
+                parse_mode="Markdown",
+            )
+        elif added_count > 0 and duplicate_count > 0:
+            await update.message.reply_text(
+                f"✅ Added {added_count} new link(s), skipped {duplicate_count} duplicate(s). (Total queued: **{total_queued}**)",
+                parse_mode="Markdown",
+            )
+        else:
+            await update.message.reply_text(
+                f"⚠️ This link is already added! (Total queued: **{total_queued}**)",
+                parse_mode="Markdown",
+            )
+        return
+
+    # ৪. নরমাল মোড: এক মেসেজে ১টি বা একাধিক লিংক থাকলে সবগুলো ডাউনলোড করা
+    lock = user_locks[user_id]
+    if lock.locked():
         await update.message.reply_text(
-            f"✅ {len(urls)}টি লিংক যুক্ত হয়েছে! (মোট জমা: **{total_queued}টি**)\n"
-            "আরও লিংক দিতে পারেন, অথবা সব শেষ হলে **'🚀 সব ভিডিও পাঠাও'** বাটনে চাপ দিন।",
-            parse_mode="Markdown",
+            "⏳ Another download is in progress. Please wait."
         )
         return
 
-    # ৪. নরমাল মোড: সাথে সাথে ডাউনলোড করে পাঠানো
-    status_msg = await update.message.reply_text("⏳ ভিডিও ডাউনলোড হচ্ছে...")
-    url = urls[0]
-    file_path, err = await safe_download_video(url)
+    async with lock:
+        status_msg = await update.message.reply_text("⏳ Starting download...")
+        total = len(urls)
+        video_batch: list[str] = []
+        failed_errors: list[str] = []
+        success_count = 0
 
-    if not file_path:
-        await status_msg.edit_text(
-            f"❌ ডাউনলোড করা যায়নি। কারণ: {err or 'লিংকটি পাবলিক কি না যাচাই করুন।'}"
-        )
-        return
+        for idx, url in enumerate(urls, start=1):
+            label = (
+                f"⏳ Downloading ({idx}/{total})..."
+                if total > 1
+                else "⏳ Downloading..."
+            )
+            progress = ProgressUpdater(status_msg, label)
+            await progress.update(custom_pct=0, force=True)
 
-    try:
-        await send_local_videos_group(update.message, user_id, [file_path])
-        await status_msg.delete()
-    except Exception:
-        await status_msg.edit_text("❌ ভিডিও পাঠাতে সমস্যা হয়েছে।")
+            kind, paths, err = await smart_download_tiktok(url, progress)
+
+            if kind == "video" and paths:
+                video_batch.extend(paths)
+                success_count += 1
+                if len(video_batch) == 10:
+                    await send_videos_album(update.message, user_id, video_batch)
+                    video_batch.clear()
+
+            elif kind == "photos" and paths:
+                if video_batch:
+                    await send_videos_album(update.message, user_id, video_batch)
+                    video_batch.clear()
+                await send_photos_album(update.message, user_id, paths)
+                success_count += 1
+
+            else:
+                failed_errors.append(err or "Download failed")
+
+        if video_batch:
+            await send_videos_album(update.message, user_id, video_batch)
+            video_batch.clear()
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        if success_count > 0:
+            done_text = "Download Complete ✅"
+            if failed_errors:
+                done_text += "\n⚠️ Some failed: " + ", ".join(failed_errors)
+            await update.message.reply_text(done_text)
+        else:
+            await update.message.reply_text(
+                f"❌ Download failed: {failed_errors[0]}"
+            )
 
 
 # ================= Telegram ও FastAPI সেটআপ =================
@@ -482,7 +879,6 @@ async def telegram_webhook(
     data = await request.json()
     update = Update.de_json(data, ptb_app.bot)
 
-    # ব্যাকগ্রাউন্ডে প্রসেস করা হচ্ছে যাতে বড় ব্যাচ ডাউনলোডে Telegram টাইমআউট না করে
     task = asyncio.create_task(ptb_app.process_update(update))
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
